@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import queue
 import sys
 import threading
 import time
@@ -31,6 +32,7 @@ user32.GetMessageW.restype = wintypes.BOOL
 user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(ctypes.c_void_p), ctypes.c_int]
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 WH_KEYBOARD_LL = 13
 WH_MOUSE_LL = 14
 WM_KEYDOWN = 0x0100
@@ -61,10 +63,16 @@ VK_F6 = 0x75
 VK_F7 = 0x76
 VK_F8 = 0x77
 VK_ESCAPE = 0x1B
+START_DELAY_SECONDS = 3
+UI_POLL_MS = 10
 
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+user32.WindowFromPoint.argtypes = [POINT]
+user32.WindowFromPoint.restype = wintypes.HWND
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -156,6 +164,13 @@ def key_name(vk: int) -> str:
     return f"VK {vk:02X}"
 
 
+def is_own_window(x: int, y: int) -> bool:
+    """Whether the screen point belongs to a window of this process."""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(user32.WindowFromPoint(POINT(x, y)), ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
 def enable_dpi_awareness() -> None:
     """Keep hook coordinates and SetCursorPos coordinates in physical pixels."""
     try:
@@ -184,7 +199,7 @@ class HookThread(threading.Thread):
         super().__init__(daemon=True)
         self.callback = callback
         self.ready = threading.Event()
-        self.error = None
+        self.failed = False
         self._keyboard_proc = None
         self._mouse_proc = None
         self.thread_id = 0
@@ -229,7 +244,7 @@ class HookThread(threading.Thread):
         k_hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._keyboard_proc, module, 0)
         m_hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc, module, 0)
         if not k_hook or not m_hook:
-            self.error = ctypes.get_last_error()
+            self.failed = True
             if k_hook:
                 user32.UnhookWindowsHookEx(k_hook)
             if m_hook:
@@ -257,8 +272,11 @@ class AutoClickerApp:
         root.iconbitmap(self.app_icon_path)
         root.geometry("800x560")
         root.minsize(680, 500)
-        self.running = False
-        self.run_mode = None
+        self.run_mode = None  # None (idle), "clicker" or "playback"
+        self.stop_event = None  # one per run, so an old worker can never be revived
+        self.inbox = queue.SimpleQueue()  # hook and worker threads -> Tk thread
+        self.held_in_recording = set()
+        self.listed_count = 0
         self.recording = False
         self.events = []
         self.started_at = 0.0
@@ -274,12 +292,13 @@ class AutoClickerApp:
         self.keep_on_top = tk.BooleanVar(value=False)
         self.keyboard_mode_minimized = False
         self.record_window_was_visible = False
-        self.hook = HookThread(self.on_input)
+        self.hook = HookThread(self.queue_input)
         self.hook.start()
         self.hook.ready.wait(2)
         self._build_ui()
         root.protocol("WM_DELETE_WINDOW", self.close)
-        if self.hook.error:
+        self.poll_id = root.after(UI_POLL_MS, self.poll_inbox)
+        if self.hook.failed:
             messagebox.showerror("輸入監聽失敗", "無法安裝鍵盤/滑鼠監聽。請重新啟動程式，或檢查 Windows 權限。")
 
     def _build_ui(self):
@@ -347,7 +366,7 @@ class AutoClickerApp:
 
         buttons = ttk.Frame(click); buttons.pack(fill="x", pady=(8, 0))
         self.action_buttons = buttons
-        self.run_button = ttk.Button(buttons, text="開始自動操作 (F6)", command=self.toggle_clicker)
+        self.run_button = ttk.Button(buttons, text="開始自動操作 (F6)", command=self.clicker_button_pressed)
         self.run_button.pack(side="left")
         ttk.Label(buttons, text="開始後按 F6 可停止。", foreground="#555").pack(side="left", padx=10)
 
@@ -451,15 +470,31 @@ class AutoClickerApp:
         h, m, s, ms = (int(v.get()) for v in self.time_vars)
         return h * 3600 + m * 60 + s + ms / 1000
 
-    def toggle_clicker(self):
-        if self.running:
-            self.running = False
-            self.run_mode = None
-            self.run_button.configure(text="開始自動操作 (F6)")
-            if self.play_button is not None and self.play_button.winfo_exists():
-                self.play_button.configure(text="循環播放 (F8)")
+    def stop_run(self):
+        if self.stop_event is not None:
+            self.stop_event.set()
+        self.run_mode = None
+        self.run_button.configure(text="開始自動操作 (F6)")
+        if self.play_button is not None and self.play_button.winfo_exists():
+            self.play_button.configure(text="循環播放 (F8)")
+        self.restore_keyboard_window()
+
+    def finish_run(self, stop, message):
+        """Report a worker's end, unless a newer run has replaced it."""
+        if stop is self.stop_event:
+            self.stop_run()
+            self.status.set(message)
+
+    def clicker_button_pressed(self):
+        # The cursor is still over this button, so give the user time to move it;
+        # otherwise the first simulated click would stop the run again.
+        at_cursor = self.action.get() == "滑鼠點擊" and self.position_mode.get() == "目前游標位置"
+        self.toggle_clicker(START_DELAY_SECONDS if at_cursor else 0)
+
+    def toggle_clicker(self, delay=0):
+        if self.run_mode is not None:
+            self.stop_run()
             self.status.set("自動操作或回放已停止。")
-            self.restore_keyboard_window()
             return
         try:
             interval = self.interval_seconds()
@@ -475,16 +510,14 @@ class AutoClickerApp:
         except ValueError as exc:
             messagebox.showerror("設定錯誤", str(exc) or "時間或座標格式不正確。")
             return
-        self.running = True
+        stop = self.stop_event = threading.Event()
         self.run_mode = "clicker"
         self.run_button.configure(text="停止自動操作 (F6)")
         self.status.set("自動操作執行中。按 F6 可停止。")
         action = self.action.get()
-        button = self.button.get()
-        key_name_value = self.key.get()
-        key_method = self.key_method.get()
-        self.worker = threading.Thread(target=self.click_loop,
-            args=(interval, x, y, action, button, key_name_value, repeats, key_method), daemon=True)
+        worker = self.worker = threading.Thread(target=self.click_loop,
+            args=(stop, delay, interval, x, y, action, self.button.get(), self.key.get(),
+                  repeats, self.key_method.get()), daemon=True)
         if action == "鍵盤按鍵":
             # Return focus to the previously active application so simulated
             # keys cannot be typed into this tool's controls.
@@ -493,42 +526,58 @@ class AutoClickerApp:
                 self.record_window_was_visible = self.record_window.state() != "withdrawn"
                 self.record_window.withdraw()
             self.root.iconify()
-            self.root.after(150, self._start_keyboard_clicker)
+            self.root.after(150, lambda: None if stop.is_set() else worker.start())
         else:
-            self.worker.start()
+            worker.start()
 
-    def _start_keyboard_clicker(self):
-        if self.running and self.run_mode == "clicker" and self.worker is not None:
-            self.worker.start()
+    @staticmethod
+    def wait_until(stop, deadline, step):
+        """Sleep until the perf_counter deadline; False if the run was stopped."""
+        while not stop.is_set():
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                return True
+            time.sleep(min(remaining, step))
+        return False
 
-    def click_loop(self, interval, x, y, action, button, key_name_value, repeats, key_method):
-        deadline = time.perf_counter()
+    def post(self, function, *args):
+        """Run a function on the Tk thread; safe to call from any thread."""
+        self.inbox.put(("call", function, args))
+
+    def click_loop(self, stop, delay, interval, x, y, action, button, key_name_value, repeats, key_method):
         count = 0
-        while self.running and (repeats == 0 or count < repeats):
-            if action == "滑鼠點擊":
-                send_click(button, x, y)
-            else:
-                mapping = {"空白鍵": 0x20, "Enter": 0x0D, "Tab": 0x09}
-                vk = mapping.get(key_name_value, ord(key_name_value) if len(key_name_value) == 1 else 0x70 + int(key_name_value[1:]) - 1)
-                send_key(vk, key_method)
-            count += 1
-            if repeats and count >= repeats:
-                break
-            deadline += interval
-            while self.running:
-                remaining = deadline - time.perf_counter()
-                if remaining <= 0:
+        message = "自動操作已停止。"
+        try:
+            for seconds in range(delay, 0, -1):
+                self.post(self.show_countdown, stop, seconds)
+                if not self.wait_until(stop, time.perf_counter() + 1, 0.05):
+                    return
+            if delay:
+                self.post(self.show_countdown, stop, 0)
+            deadline = time.perf_counter()
+            while not stop.is_set():
+                if action == "滑鼠點擊":
+                    send_click(button, x, y)
+                else:
+                    mapping = {"空白鍵": 0x20, "Enter": 0x0D, "Tab": 0x09}
+                    vk = mapping.get(key_name_value, ord(key_name_value) if len(key_name_value) == 1 else 0x70 + int(key_name_value[1:]) - 1)
+                    send_key(vk, key_method)
+                count += 1
+                if repeats and count >= repeats:
+                    message = f"自動操作完成，共執行 {count} 次。"
                     break
-                time.sleep(min(remaining, 0.05))
-        if self.run_mode == "clicker":
-            self.running = False
-            self.run_mode = None
-            if self.keyboard_mode_minimized:
-                self.root.after(0, self.restore_keyboard_window)
-            self.root.after(0, lambda: self.run_button.configure(text="開始自動操作 (F6)"))
-            message = (f"自動操作完成，共執行 {count} 次。" if repeats and count >= repeats
-                       else "自動操作已停止。")
-            self.root.after(0, lambda: self.status.set(message))
+                deadline += interval
+                self.wait_until(stop, deadline, 0.05)
+        except (OSError, ValueError) as exc:
+            message = f"自動操作失敗：{exc}"
+        finally:
+            self.post(self.finish_run, stop, message)
+
+    def show_countdown(self, stop, seconds):
+        if stop is not self.stop_event or stop.is_set():
+            return
+        self.status.set(f"{seconds} 秒後開始，請把游標移到目標位置。按 F6 可取消。" if seconds
+                        else "自動操作執行中。按 F6 可停止。")
 
     def begin_pick_position(self):
         if self.action.get() != "滑鼠點擊":
@@ -542,42 +591,75 @@ class AutoClickerApp:
         self.position_mode.set("指定座標")
         self.status.set(f"已選取座標 ({x}, {y})；也可直接編輯 X、Y。")
 
-    def on_input(self, kind, value, x, y):
+    def queue_input(self, kind, value, x, y):
+        # Runs inside the low-level hook: only enqueue, so input is never delayed.
+        self.inbox.put(("input", time.perf_counter(), kind, value, x, y))
+
+    def poll_inbox(self):
+        # Reschedule first so a handler that opens a dialog does not stall the queue.
+        self.poll_id = self.root.after(UI_POLL_MS, self.poll_inbox)
+        try:
+            while not self.inbox.empty():
+                item = self.inbox.get()
+                if item[0] == "input":
+                    self.on_input(*item[1:])
+                else:
+                    item[1](*item[2])
+        finally:
+            self.append_new_events()
+
+    def on_input(self, when, kind, value, x, y):
         if kind == "key_down" and value in (VK_F6, VK_F7, VK_F8):
-            command = {VK_F6: self.toggle_clicker, VK_F7: self.toggle_recording,
-                       VK_F8: self.toggle_playback}[value]
-            self.root.after(0, command)
+            if value == VK_F6:
+                self.toggle_clicker()
+            elif value == VK_F7:
+                self.toggle_recording(when)
+            else:
+                self.toggle_playback()
             return
         if kind == "key_down" and value == VK_ESCAPE and self.pick_position:
             self.pick_position = False
-            self.root.after(0, lambda: self.status.set("已取消選取座標。"))
+            self.status.set("已取消選取座標。")
             return
         if kind == "mouse_down" and self.pick_position:
             self.pick_position = False
-            self.root.after(0, lambda: self.set_picked_position(x, y))
+            self.set_picked_position(x, y)
             return
-        if not self.recording:
-            return
-        elapsed = time.perf_counter() - self.started_at
-        if kind in ("mouse_move", "mouse_down", "mouse_up"):
-            if kind == "mouse_move":
-                now = time.perf_counter()
-                point = (x, y)
-                if now - self.last_move_recorded < 0.015 or point == self.last_move_point:
+        if self.recording:
+            self.record_input(when, kind, value, x, y)
+
+    def record_input(self, when, kind, value, x, y):
+        elapsed = max(0.0, when - self.started_at)
+        if kind == "mouse_move":
+            point = (x, y)
+            if when - self.last_move_recorded < 0.015 or point == self.last_move_point:
+                return
+            self.last_move_recorded, self.last_move_point = when, point
+        else:
+            # Keep a release only if its press was recorded. This drops F6/F7/F8
+            # releases and clicks on this tool's own windows.
+            held = (kind.split("_")[0], value)
+            if kind.endswith("_down"):
+                if kind == "mouse_down" and is_own_window(x, y):
                     return
-                self.last_move_recorded, self.last_move_point = now, point
+                self.held_in_recording.add(held)
+            elif held in self.held_in_recording:
+                self.held_in_recording.discard(held)
+            else:
+                return
+        if kind.startswith("mouse_"):
             event = {"t": elapsed, "kind": kind, "x": x, "y": y}
             if kind != "mouse_move":
                 event["button"] = value
         else:
             event = {"t": elapsed, "kind": kind, "vk": value, "name": key_name(value)}
         self.events.append(event)
-        self.root.after(0, self.refresh_events)
 
-    def toggle_recording(self):
+    def toggle_recording(self, when=None):
         self.recording = not self.recording
         if self.recording:
-            self.started_at = time.perf_counter()
+            self.started_at = time.perf_counter() if when is None else when
+            self.held_in_recording.clear()
             self.last_move_recorded = 0.0
             self.last_move_point = None
             if self.record_button is not None and self.record_button.winfo_exists():
@@ -589,23 +671,31 @@ class AutoClickerApp:
             self.status.set(f"錄製完成，共 {len(self.events)} 個動作。")
 
     def refresh_events(self):
+        """Rebuild the whole list (after opening, clearing or importing)."""
+        self.listed_count = 0
+        if self.event_list is not None and self.event_list.winfo_exists():
+            self.event_list.delete(0, tk.END)
+        self.append_new_events()
+
+    def append_new_events(self):
         if self.event_list is None or not self.event_list.winfo_exists():
             return
-        self.event_list.delete(0, tk.END)
-        for event in self.events:
+        for event in self.events[self.listed_count:]:
             stamp = f"{event['t']:8.3f}s"
             if event["kind"].startswith("key_"):
                 action = "按下" if event["kind"] == "key_down" else "放開"
                 desc = f"鍵盤　{action} {event['name']}"
-            elif event["kind"].startswith("mouse_") and event["kind"] != "mouse_move":
+            elif event["kind"] != "mouse_move":
                 action = "按下" if event["kind"] == "mouse_down" else "放開"
                 desc = f"滑鼠　{action} {event['button']}　({event['x']}, {event['y']})"
             else:
                 desc = f"滑鼠移動　({event['x']}, {event['y']})"
             self.event_list.insert(tk.END, f"{stamp}  {desc}")
+        self.listed_count = len(self.events)
 
     def clear_recording(self):
         self.recording = False
+        self.held_in_recording.clear()
         self.events.clear()
         if self.record_button is not None and self.record_button.winfo_exists():
             self.record_button.configure(text="開始錄製 (F7)")
@@ -613,7 +703,7 @@ class AutoClickerApp:
         self.status.set("錄製已清除。")
 
     def play_recording(self):
-        if self.running:
+        if self.run_mode is not None:
             return
         if not self.events:
             messagebox.showinfo("沒有錄製內容", "請先錄製一些滑鼠或鍵盤動作。")
@@ -625,7 +715,7 @@ class AutoClickerApp:
         except ValueError:
             messagebox.showerror("輪數錯誤", "播放輪數請輸入 0 或正整數。")
             return
-        self.running = True
+        stop = self.stop_event = threading.Event()
         self.run_mode = "playback"
         self.status.set("正在循環播放。按 F8 或 F6 可停止。")
         self.run_button.configure(text="停止播放 (F8)")
@@ -633,61 +723,50 @@ class AutoClickerApp:
             self.play_button.configure(text="停止播放 (F8)")
         snapshot = [dict(event) for event in self.events]
         key_method = self.key_method.get()
-        self.worker = threading.Thread(target=self.play_loop, args=(snapshot, loops, key_method), daemon=True)
+        self.worker = threading.Thread(target=self.play_loop, args=(stop, snapshot, loops, key_method), daemon=True)
         self.worker.start()
 
     def toggle_playback(self):
-        if self.running:
-            if self.run_mode != "playback":
-                return
-            self.running = False
-            self.run_mode = None
-            self.status.set("正在停止回放…")
-        else:
+        if self.run_mode is None:
             self.play_recording()
+        elif self.run_mode == "playback":
+            self.stop_run()
+            self.status.set("回放已停止。")
 
-    def play_loop(self, events, loops, key_method):
-        completed = True
+    def play_loop(self, stop, events, loops, key_method):
         loop_index = 0
         held_keys = set()
         held_buttons = set()
-        while self.running and (loops == 0 or loop_index < loops):
-            start = time.perf_counter()
-            for event in events:
-                while self.running:
-                    remaining = start + event["t"] - time.perf_counter()
-                    if remaining <= 0:
+        message = "回放已停止。"
+        try:
+            while not stop.is_set() and (loops == 0 or loop_index < loops):
+                start = time.perf_counter()
+                for event in events:
+                    if not self.wait_until(stop, start + event["t"], 0.02):
                         break
-                    time.sleep(min(remaining, 0.02))
-                if not self.running:
-                    completed = False
-                    break
-                kind = event["kind"]
-                if kind == "mouse_move":
-                    send_mouse_move(event["x"], event["y"])
-                elif kind in ("mouse_down", "mouse_up"):
-                    down = kind == "mouse_down"
-                    send_mouse_event(event["button"], down, event["x"], event["y"])
-                    (held_buttons.add if down else held_buttons.discard)(event["button"])
+                    kind = event["kind"]
+                    if kind == "mouse_move":
+                        send_mouse_move(event["x"], event["y"])
+                    elif kind in ("mouse_down", "mouse_up"):
+                        down = kind == "mouse_down"
+                        send_mouse_event(event["button"], down, event["x"], event["y"])
+                        (held_buttons.add if down else held_buttons.discard)(event["button"])
+                    else:
+                        down = kind == "key_down"
+                        send_key_event(event["vk"], down, key_method)
+                        (held_keys.add if down else held_keys.discard)(event["vk"])
                 else:
-                    down = kind == "key_down"
-                    send_key_event(event["vk"], down, key_method)
-                    (held_keys.add if down else held_keys.discard)(event["vk"])
-            if not self.running:
-                break
-            loop_index += 1
-        for vk in held_keys:
-            send_key_event(vk, False, key_method)
-        for button in held_buttons:
-            send_mouse_event(button, False)
-        self.running = False
-        self.run_mode = None
-        self.root.after(0, lambda: self.run_button.configure(text="開始自動操作 (F6)"))
-        if self.play_button is not None and self.play_button.winfo_exists():
-            self.root.after(0, lambda: self.play_button.configure(text="循環播放 (F8)"))
-        message = (f"錄製播放完成，共 {loop_index} 輪。" if loops else
-                   ("持續播放已停止。" if not completed else "錄製播放完成。"))
-        self.root.after(0, lambda: self.status.set(message))
+                    loop_index += 1
+            if loops and loop_index >= loops:
+                message = f"錄製播放完成，共 {loop_index} 輪。"
+        except (OSError, ValueError) as exc:
+            message = f"回放失敗：{exc}"
+        finally:
+            for vk in held_keys:
+                send_key_event(vk, False, key_method)
+            for button in held_buttons:
+                send_mouse_event(button, False)
+            self.post(self.finish_run, stop, message)
 
     def export_recording(self):
         path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=(("JSON 檔案", "*.json"),))
@@ -740,10 +819,14 @@ class AutoClickerApp:
             messagebox.showerror("匯入失敗", str(exc))
 
     def close(self):
-        self.running = False
+        if self.stop_event is not None:
+            self.stop_event.set()
+        if self.worker is not None and self.worker.is_alive():
+            self.worker.join(timeout=1)
         self.run_mode = None
         self.recording = False
         self.pick_position = False
+        self.root.after_cancel(self.poll_id)
         self.hook.stop()
         self.root.destroy()
 
