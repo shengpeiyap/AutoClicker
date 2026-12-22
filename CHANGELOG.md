@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.0 — 2026-12-22
+
+- Added scheduled tasks: click buttons or replay a recording in chosen windows on a timer, once the user is idle, then restore focus and cursor (F9).
+- Tasks can be reordered by priority; due clicks in one window share a single switch.
+- Added a click-through status badge and start/stop tones.
+- Starting by button at the current cursor position now counts down 3 seconds.
+- Fixed the UI slowing down during long recordings, stray release events in recordings, two runs overlapping after a quick restart, silent hook installation failure, and keys staying held when closing during playback.
+- Fixed the broken build command in README.
+
 ## 1.0.2 — 2026-10-27
 
 - Applied the bundled mouse icon to the main and recording windows at runtime, in addition to the executable file icon.
