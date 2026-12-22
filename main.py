@@ -10,8 +10,11 @@ import sys
 import threading
 import time
 import tkinter as tk
+import winsound
 from ctypes import wintypes
 from tkinter import filedialog, messagebox, ttk
+
+import window_click
 
 
 def resource_path(relative_path: str) -> str:
@@ -62,9 +65,15 @@ MOUSEEVENTF_MIDDLEUP = 0x0040
 VK_F6 = 0x75
 VK_F7 = 0x76
 VK_F8 = 0x77
+VK_F9 = 0x78
 VK_ESCAPE = 0x1B
 START_DELAY_SECONDS = 3
+RETRY_SECONDS = 30
 UI_POLL_MS = 10
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020  # mouse input passes through to what is below
+WS_EX_TOOLWINDOW = 0x00000080  # no taskbar button
+WS_EX_NOACTIVATE = 0x08000000  # never takes keyboard focus
 
 
 class POINT(ctypes.Structure):
@@ -73,6 +82,8 @@ class POINT(ctypes.Structure):
 
 user32.WindowFromPoint.argtypes = [POINT]
 user32.WindowFromPoint.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.LONG]
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -264,14 +275,47 @@ class HookThread(threading.Thread):
             user32.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)
 
 
+def beep(started: bool) -> None:
+    """High tone for start, low tone for stop, without blocking the UI."""
+    threading.Thread(target=winsound.Beep, args=(1200 if started else 600, 120), daemon=True).start()
+
+
+class StatusOverlay:
+    """Screen-corner badge shown while something runs, even if the app is hidden."""
+    def __init__(self, root):
+        self.window = window = tk.Toplevel(root)
+        window.overrideredirect(True)
+        window.attributes("-alpha", 0.0)  # stays mapped; showing it never moves focus
+        window.attributes("-topmost", True)
+        self.label = tk.Label(window, bg="#b3261e", fg="white", justify="left", padx=12, pady=6,
+                              font=("Microsoft JhengHei UI", 11, "bold"))
+        self.label.pack()
+        window.update_idletasks()
+        hwnd = int(window.wm_frame(), 16)
+        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE,
+                              style | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)
+
+    def show(self, text):
+        if not text:
+            self.window.attributes("-alpha", 0.0)
+            return
+        self.label.configure(text=text)
+        self.window.update_idletasks()
+        x = self.window.winfo_screenwidth() - self.label.winfo_reqwidth() - 16
+        self.window.geometry(f"+{x}+16")
+        self.window.attributes("-topmost", True)
+        self.window.attributes("-alpha", 0.9)
+
+
 class AutoClickerApp:
     def __init__(self, root):
         self.root = root
         root.title("自動點擊")
         self.app_icon_path = resource_path("mouse.ico")
         root.iconbitmap(self.app_icon_path)
-        root.geometry("800x560")
-        root.minsize(680, 500)
+        root.geometry("800x660")
+        root.minsize(720, 620)
         self.run_mode = None  # None (idle), "clicker" or "playback"
         self.stop_event = None  # one per run, so an old worker can never be revived
         self.inbox = queue.SimpleQueue()  # hook and worker threads -> Tk thread
@@ -281,6 +325,8 @@ class AutoClickerApp:
         self.events = []
         self.started_at = 0.0
         self.pick_position = False
+        self.pick_for_schedule = False
+        self.schedule_target = None
         self.last_move_recorded = 0.0
         self.last_move_point = None
         self.loop_count = tk.StringVar(value="0")
@@ -296,6 +342,8 @@ class AutoClickerApp:
         self.hook.start()
         self.hook.ready.wait(2)
         self._build_ui()
+        self.overlay = StatusOverlay(root)
+        self.shown_state = (None, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_id = root.after(UI_POLL_MS, self.poll_inbox)
         if self.hook.failed:
@@ -307,7 +355,7 @@ class AutoClickerApp:
         ttk.Label(outer, text="自動點擊", font=("Microsoft JhengHei UI", 18, "bold")).pack(anchor="w")
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(2, 12))
-        ttk.Label(header, text="F6 開始/停止自動操作　·　F7 錄製　·　F8 播放/停止回放", foreground="#555").pack(side="left")
+        ttk.Label(header, text="F6 開始/停止自動操作　·　F7 錄製　·　F8 播放/停止回放　·　F9 定時點擊", foreground="#555").pack(side="left")
         ttk.Checkbutton(header, text="主窗口保持最前", variable=self.keep_on_top,
                         command=self.apply_topmost).pack(side="right")
 
@@ -369,6 +417,23 @@ class AutoClickerApp:
         self.run_button = ttk.Button(buttons, text="開始自動操作 (F6)", command=self.clicker_button_pressed)
         self.run_button.pack(side="left")
         ttk.Label(buttons, text="開始後按 F6 可停止。", foreground="#555").pack(side="left", padx=10)
+
+        schedule = ttk.LabelFrame(outer, text="定時點擊（切到目標視窗點一下，再切回來）", padding=10)
+        schedule.pack(fill="x", pady=(0, 10))
+        row = ttk.Frame(schedule); row.pack(fill="x")
+        ttk.Button(row, text="選取目標按鈕…", command=self.begin_pick_target).pack(side="left")
+        self.target_text = tk.StringVar(value="尚未選取")
+        ttk.Label(row, textvariable=self.target_text, foreground="#555").pack(side="left", padx=10)
+        row = ttk.Frame(schedule); row.pack(fill="x", pady=(8, 0))
+        ttk.Label(row, text="每隔").pack(side="left")
+        self.schedule_minutes = tk.StringVar(value="10")
+        ttk.Entry(row, textvariable=self.schedule_minutes, width=7).pack(side="left", padx=4)
+        ttk.Label(row, text="分鐘，且閒置").pack(side="left")
+        self.idle_seconds = tk.StringVar(value="3")
+        ttk.Entry(row, textvariable=self.idle_seconds, width=5).pack(side="left", padx=4)
+        ttk.Label(row, text="秒後執行").pack(side="left")
+        self.schedule_button = ttk.Button(row, text="開始定時點擊 (F9)", command=self.toggle_schedule)
+        self.schedule_button.pack(side="right")
 
         record_access = ttk.LabelFrame(outer, text="錄製與回放", padding=10)
         record_access.pack(fill="x", pady=(0, 10))
@@ -475,6 +540,7 @@ class AutoClickerApp:
             self.stop_event.set()
         self.run_mode = None
         self.run_button.configure(text="開始自動操作 (F6)")
+        self.schedule_button.configure(text="開始定時點擊 (F9)")
         if self.play_button is not None and self.play_button.winfo_exists():
             self.play_button.configure(text="循環播放 (F8)")
         self.restore_keyboard_window()
@@ -492,6 +558,9 @@ class AutoClickerApp:
         self.toggle_clicker(START_DELAY_SECONDS if at_cursor else 0)
 
     def toggle_clicker(self, delay=0):
+        if self.run_mode == "schedule":
+            self.status.set("定時點擊進行中，請先按 F9 停止。")
+            return
         if self.run_mode is not None:
             self.stop_run()
             self.status.set("自動操作或回放已停止。")
@@ -583,6 +652,7 @@ class AutoClickerApp:
         if self.action.get() != "滑鼠點擊":
             return
         self.pick_position = True
+        self.pick_for_schedule = False
         self.status.set("請在螢幕上點一下目標位置；按 Esc 可取消。")
 
     def set_picked_position(self, x, y):
@@ -607,13 +677,111 @@ class AutoClickerApp:
                     item[1](*item[2])
         finally:
             self.append_new_events()
+            self.update_indicator()
+
+    def update_indicator(self):
+        state = (self.run_mode, self.recording)
+        if state == self.shown_state:
+            return
+        previous_mode, was_recording = self.shown_state
+        self.shown_state = state
+        lines = []
+        if self.run_mode == "clicker":
+            lines.append("● 自動操作中　F6 停止")
+        elif self.run_mode == "playback":
+            lines.append("● 回放中　F8 停止")
+        elif self.run_mode == "schedule":
+            lines.append("● 定時點擊中　F9 停止")
+        if self.recording:
+            lines.append("● 錄製中　F7 停止")
+        self.overlay.show("\n".join(lines))
+        started = ((self.run_mode is not None and self.run_mode != previous_mode)
+                   or (self.recording and not was_recording))
+        beep(started)
+
+    def begin_pick_target(self):
+        if self.run_mode == "schedule":
+            return
+        self.pick_position = True
+        self.pick_for_schedule = True
+        self.status.set("切到目標程式，點一下要定時點擊的按鈕（這一下會真的點到）；按 Esc 取消。")
+
+    def set_schedule_target(self, x, y):
+        target = None if is_own_window(x, y) else window_click.target_at(x, y)
+        if target is None:
+            self.status.set("沒有選到其他程式的視窗，請重新選取。")
+            return
+        self.schedule_target = target
+        self.target_text.set(f"{target.title[:40]}　({target.x}, {target.y})")
+        self.status.set("已選取目標。設定間隔後按「開始定時點擊」。")
+
+    def toggle_schedule(self):
+        if self.run_mode == "schedule":
+            self.stop_run()
+            self.status.set("定時點擊已停止。")
+            return
+        if self.run_mode is not None:
+            self.status.set("請先停止目前的自動操作或回放，再開始定時點擊。")
+            return
+        target = self.schedule_target
+        if target is None or not window_click.exists(target):
+            messagebox.showerror("尚未選取目標", "請先按「選取目標按鈕…」。目標程式重開後需要重新選取。")
+            return
+        try:
+            minutes = float(self.schedule_minutes.get())
+            idle = float(self.idle_seconds.get())
+            if not (0.1 <= minutes <= 1440 and 0 <= idle <= 600):
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("設定錯誤", "間隔請輸入 0.1 到 1440 分鐘，閒置請輸入 0 到 600 秒。")
+            return
+        stop = self.stop_event = threading.Event()
+        self.run_mode = "schedule"
+        self.schedule_button.configure(text="停止定時點擊 (F9)")
+        self.status.set(f"定時點擊已開始，閒置 {idle:g} 秒後執行第一次。")
+        self.worker = threading.Thread(target=self.schedule_loop,
+                                       args=(stop, target, minutes * 60, idle), daemon=True)
+        self.worker.start()
+
+    def schedule_loop(self, stop, target, interval, idle):
+        count = 0
+        message = "定時點擊已停止。"
+        try:
+            while not stop.is_set():
+                if not window_click.exists(target):
+                    message = "目標視窗已關閉，定時點擊停止。"
+                    break
+                if not window_click.user_is_idle(idle):
+                    stop.wait(0.2)
+                    continue
+                try:
+                    window_click.click_once(target, lambda: send_mouse_event("左鍵", True),
+                                            lambda: send_mouse_event("左鍵", False))
+                    count += 1
+                    wait, result = interval, f"已點擊 {count} 次"
+                except OSError as exc:
+                    wait, result = min(interval, RETRY_SECONDS), f"這次沒有點擊：{exc}"
+                due = time.strftime("%H:%M:%S", time.localtime(time.time() + wait))
+                self.post(self.show_schedule_status, stop, f"{result}。下次約 {due}。")
+                end = time.perf_counter() + wait
+                while (window_click.exists(target) and time.perf_counter() < end
+                       and self.wait_until(stop, min(end, time.perf_counter() + 1), 0.2)):
+                    pass
+        finally:
+            self.post(self.finish_run, stop, message)
+
+    def show_schedule_status(self, stop, text):
+        if stop is self.stop_event and not stop.is_set():
+            self.status.set(text)
 
     def on_input(self, when, kind, value, x, y):
-        if kind == "key_down" and value in (VK_F6, VK_F7, VK_F8):
+        if kind == "key_down" and value in (VK_F6, VK_F7, VK_F8, VK_F9):
             if value == VK_F6:
                 self.toggle_clicker()
             elif value == VK_F7:
                 self.toggle_recording(when)
+            elif value == VK_F9:
+                self.toggle_schedule()
             else:
                 self.toggle_playback()
             return
@@ -623,7 +791,10 @@ class AutoClickerApp:
             return
         if kind == "mouse_down" and self.pick_position:
             self.pick_position = False
-            self.set_picked_position(x, y)
+            if self.pick_for_schedule:
+                self.set_schedule_target(x, y)
+            else:
+                self.set_picked_position(x, y)
             return
         if self.recording:
             self.record_input(when, kind, value, x, y)
@@ -664,7 +835,7 @@ class AutoClickerApp:
             self.last_move_point = None
             if self.record_button is not None and self.record_button.winfo_exists():
                 self.record_button.configure(text="停止錄製 (F7)")
-            self.status.set("正在錄製鍵盤按鍵/長按及滑鼠移動/點擊/拖曳。F6/F7/F8 不會被記錄。")
+            self.status.set("正在錄製鍵盤按鍵/長按及滑鼠移動/點擊/拖曳。F6～F9 不會被記錄。")
         else:
             if self.record_button is not None and self.record_button.winfo_exists():
                 self.record_button.configure(text="開始錄製 (F7)")
