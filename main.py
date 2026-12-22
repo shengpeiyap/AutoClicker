@@ -13,6 +13,7 @@ import tkinter as tk
 import winsound
 from ctypes import wintypes
 from tkinter import filedialog, messagebox, ttk
+from typing import NamedTuple
 
 import window_click
 
@@ -69,6 +70,7 @@ VK_F9 = 0x78
 VK_ESCAPE = 0x1B
 START_DELAY_SECONDS = 3
 RETRY_SECONDS = 30
+BATCH_WINDOW_SECONDS = 2  # clicks due this close share one window switch
 UI_POLL_MS = 10
 GWL_EXSTYLE = -20
 WS_EX_TRANSPARENT = 0x00000020  # mouse input passes through to what is below
@@ -280,6 +282,20 @@ def beep(started: bool) -> None:
     threading.Thread(target=winsound.Beep, args=(1200 if started else 600, 120), daemon=True).start()
 
 
+class Task(NamedTuple):
+    """One scheduled job: click a button, or replay a recording, in a window."""
+    hwnd: int
+    title: str
+    minutes: float
+    click: tuple[int, int] | None = None  # client coordinates
+    events: tuple = ()  # recorded events with client coordinates
+
+    def label(self) -> str:
+        what = (f"點擊 ({self.click[0]}, {self.click[1]})" if self.click
+                else f"回放 {len(self.events)} 個動作")
+        return f"每 {self.minutes:g} 分鐘　{what}　—　{self.title[:40]}"
+
+
 class StatusOverlay:
     """Screen-corner badge shown while something runs, even if the app is hidden."""
     def __init__(self, root):
@@ -314,8 +330,8 @@ class AutoClickerApp:
         root.title("自動點擊")
         self.app_icon_path = resource_path("mouse.ico")
         root.iconbitmap(self.app_icon_path)
-        root.geometry("800x660")
-        root.minsize(720, 620)
+        root.geometry("800x760")
+        root.minsize(720, 720)
         self.run_mode = None  # None (idle), "clicker" or "playback"
         self.stop_event = None  # one per run, so an old worker can never be revived
         self.inbox = queue.SimpleQueue()  # hook and worker threads -> Tk thread
@@ -326,7 +342,9 @@ class AutoClickerApp:
         self.started_at = 0.0
         self.pick_position = False
         self.pick_for_schedule = False
-        self.schedule_target = None
+        self.tasks = []
+        self.recording_window = None  # (hwnd, title, client origin x, y)
+        self.physical_presses = 0
         self.last_move_recorded = 0.0
         self.last_move_point = None
         self.loop_count = tk.StringVar(value="0")
@@ -355,7 +373,7 @@ class AutoClickerApp:
         ttk.Label(outer, text="自動點擊", font=("Microsoft JhengHei UI", 18, "bold")).pack(anchor="w")
         header = ttk.Frame(outer)
         header.pack(fill="x", pady=(2, 12))
-        ttk.Label(header, text="F6 開始/停止自動操作　·　F7 錄製　·　F8 播放/停止回放　·　F9 定時點擊", foreground="#555").pack(side="left")
+        ttk.Label(header, text="F6 開始/停止自動操作　·　F7 錄製　·　F8 播放/停止回放　·　F9 定時任務", foreground="#555").pack(side="left")
         ttk.Checkbutton(header, text="主窗口保持最前", variable=self.keep_on_top,
                         command=self.apply_topmost).pack(side="right")
 
@@ -418,21 +436,26 @@ class AutoClickerApp:
         self.run_button.pack(side="left")
         ttk.Label(buttons, text="開始後按 F6 可停止。", foreground="#555").pack(side="left", padx=10)
 
-        schedule = ttk.LabelFrame(outer, text="定時點擊（切到目標視窗點一下，再切回來）", padding=10)
+        schedule = ttk.LabelFrame(outer, text="定時任務（切到目標視窗執行，再切回來）", padding=10)
         schedule.pack(fill="x", pady=(0, 10))
         row = ttk.Frame(schedule); row.pack(fill="x")
-        ttk.Button(row, text="選取目標按鈕…", command=self.begin_pick_target).pack(side="left")
-        self.target_text = tk.StringVar(value="尚未選取")
-        ttk.Label(row, textvariable=self.target_text, foreground="#555").pack(side="left", padx=10)
-        row = ttk.Frame(schedule); row.pack(fill="x", pady=(8, 0))
-        ttk.Label(row, text="每隔").pack(side="left")
+        ttk.Label(row, text="新任務每隔").pack(side="left")
         self.schedule_minutes = tk.StringVar(value="10")
         ttk.Entry(row, textvariable=self.schedule_minutes, width=7).pack(side="left", padx=4)
-        ttk.Label(row, text="分鐘，且閒置").pack(side="left")
+        ttk.Label(row, text="分鐘").pack(side="left")
+        ttk.Button(row, text="新增點擊任務…", command=self.begin_pick_target).pack(side="left", padx=(12, 0))
+        ttk.Label(row, text="越上面越優先；回放任務從錄製面板新增", foreground="#555").pack(side="left", padx=10)
+        self.task_list = tk.Listbox(schedule, height=4, selectmode="browse")
+        self.task_list.pack(fill="x", pady=8)
+        row = ttk.Frame(schedule); row.pack(fill="x")
+        ttk.Button(row, text="移除選取", command=self.remove_task).pack(side="left")
+        ttk.Button(row, text="上移", width=5, command=lambda: self.move_task(-1)).pack(side="left", padx=(4, 0))
+        ttk.Button(row, text="下移", width=5, command=lambda: self.move_task(1)).pack(side="left", padx=(4, 0))
+        ttk.Label(row, text="閒置").pack(side="left", padx=(12, 0))
         self.idle_seconds = tk.StringVar(value="3")
         ttk.Entry(row, textvariable=self.idle_seconds, width=5).pack(side="left", padx=4)
-        ttk.Label(row, text="秒後執行").pack(side="left")
-        self.schedule_button = ttk.Button(row, text="開始定時點擊 (F9)", command=self.toggle_schedule)
+        ttk.Label(row, text="秒後才執行").pack(side="left")
+        self.schedule_button = ttk.Button(row, text="開始定時任務 (F9)", command=self.toggle_schedule)
         self.schedule_button.pack(side="right")
 
         record_access = ttk.LabelFrame(outer, text="錄製與回放", padding=10)
@@ -487,6 +510,13 @@ class AutoClickerApp:
         self.record_key_method_box = ttk.Combobox(settings_bar, textvariable=self.key_method,
             values=("虛擬鍵碼", "掃描碼"), state="readonly", width=10)
         self.record_key_method_box.pack(side="left", padx=6)
+        schedule_bar = ttk.Frame(toolbar)
+        schedule_bar.pack(fill="x", pady=(6, 0))
+        ttk.Label(schedule_bar, text="定時回放：每隔").pack(side="left")
+        ttk.Entry(schedule_bar, textvariable=self.schedule_minutes, width=7).pack(side="left", padx=4)
+        ttk.Label(schedule_bar, text="分鐘").pack(side="left")
+        ttk.Button(schedule_bar, text="把目前錄製加入定時任務",
+                   command=self.add_replay_task).pack(side="left", padx=(12, 0))
         self.event_list = tk.Listbox(outer, height=18, font=("Consolas", 10), selectmode="browse")
         self.event_list.pack(fill="both", expand=True)
         self.refresh_events()
@@ -540,7 +570,7 @@ class AutoClickerApp:
             self.stop_event.set()
         self.run_mode = None
         self.run_button.configure(text="開始自動操作 (F6)")
-        self.schedule_button.configure(text="開始定時點擊 (F9)")
+        self.schedule_button.configure(text="開始定時任務 (F9)")
         if self.play_button is not None and self.play_button.winfo_exists():
             self.play_button.configure(text="循環播放 (F8)")
         self.restore_keyboard_window()
@@ -559,7 +589,7 @@ class AutoClickerApp:
 
     def toggle_clicker(self, delay=0):
         if self.run_mode == "schedule":
-            self.status.set("定時點擊進行中，請先按 F9 停止。")
+            self.status.set("定時任務進行中，請先按 F9 停止。")
             return
         if self.run_mode is not None:
             self.stop_run()
@@ -663,6 +693,8 @@ class AutoClickerApp:
 
     def queue_input(self, kind, value, x, y):
         # Runs inside the low-level hook: only enqueue, so input is never delayed.
+        if kind in ("key_down", "mouse_down"):
+            self.physical_presses += 1
         self.inbox.put(("input", time.perf_counter(), kind, value, x, y))
 
     def poll_inbox(self):
@@ -691,7 +723,7 @@ class AutoClickerApp:
         elif self.run_mode == "playback":
             lines.append("● 回放中　F8 停止")
         elif self.run_mode == "schedule":
-            lines.append("● 定時點擊中　F9 停止")
+            lines.append("● 定時任務中　F9 停止")
         if self.recording:
             lines.append("● 錄製中　F7 停止")
         self.overlay.show("\n".join(lines))
@@ -699,8 +731,50 @@ class AutoClickerApp:
                    or (self.recording and not was_recording))
         beep(started)
 
+    def new_task_minutes(self):
+        try:
+            minutes = float(self.schedule_minutes.get())
+            if not 0.1 <= minutes <= 1440:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("設定錯誤", "間隔請輸入 0.1 到 1440 分鐘。")
+            return None
+        return minutes
+
+    def add_task(self, task):
+        self.tasks.append(task)
+        self.task_list.insert(tk.END, task.label())
+        self.status.set(f"已新增任務，共 {len(self.tasks)} 個。按 F9 開始。")
+
+    def remove_task(self):
+        selected = self.task_list.curselection()
+        if self.run_mode == "schedule" or not selected:
+            self.status.set("請先停止定時任務，再選取要移除的項目。")
+            return
+        del self.tasks[selected[0]]
+        self.task_list.delete(selected[0])
+
+    def move_task(self, step):
+        selected = self.task_list.curselection()
+        if self.run_mode == "schedule" or not selected:
+            self.status.set("請先停止定時任務，再選取要移動的項目。")
+            return
+        old = selected[0]
+        new = old + step
+        if not 0 <= new < len(self.tasks):
+            return
+        task = self.tasks.pop(old)
+        self.tasks.insert(new, task)
+        self.task_list.delete(old)
+        self.task_list.insert(new, task.label())
+        self.task_list.selection_set(new)
+        self.task_list.see(new)
+
     def begin_pick_target(self):
         if self.run_mode == "schedule":
+            self.status.set("定時任務進行中，請先按 F9 停止再新增。")
+            return
+        if self.new_task_minutes() is None:
             return
         self.pick_position = True
         self.pick_for_schedule = True
@@ -708,67 +782,163 @@ class AutoClickerApp:
 
     def set_schedule_target(self, x, y):
         target = None if is_own_window(x, y) else window_click.target_at(x, y)
-        if target is None:
-            self.status.set("沒有選到其他程式的視窗，請重新選取。")
+        minutes = self.new_task_minutes()
+        if target is None or minutes is None:
+            self.status.set("沒有新增任務，請重新選取其他程式的視窗。")
             return
-        self.schedule_target = target
-        self.target_text.set(f"{target.title[:40]}　({target.x}, {target.y})")
-        self.status.set("已選取目標。設定間隔後按「開始定時點擊」。")
+        self.add_task(Task(target.hwnd, target.title, minutes, click=(target.x, target.y)))
+
+    def remember_window(self, kind, x, y):
+        """Note which window a recording was made in, for scheduled replay."""
+        if self.recording_window is not None:
+            return
+        if kind == "mouse_down":
+            hwnd = window_click.window_at(x, y)
+        else:
+            hwnd = window_click.user32.GetForegroundWindow()
+        if hwnd and not window_click.is_own(hwnd):
+            origin = window_click.screen_point(hwnd, 0, 0)
+            self.recording_window = (hwnd, window_click.title_of(hwnd), *origin)
+
+    def add_replay_task(self):
+        if self.run_mode == "schedule" or self.recording:
+            self.status.set("請先停止錄製與定時任務。")
+            return
+        minutes = self.new_task_minutes()
+        if minutes is None:
+            return
+        if not self.events or self.recording_window is None:
+            messagebox.showinfo("無法加入", "請先清除，再在目標程式裡錄一段含點擊或按鍵的操作。"
+                                "匯入的錄製沒有視窗資訊，需要重新錄製。")
+            return
+        hwnd, title, left, top = self.recording_window
+        start = self.events[0]["t"]
+        events = []
+        for event in self.events:
+            copy = {**event, "t": max(0.0, event["t"] - start)}
+            if "x" in copy:
+                copy["x"], copy["y"] = copy["x"] - left, copy["y"] - top
+            events.append(copy)
+        self.add_task(Task(hwnd, title, minutes, events=tuple(events)))
 
     def toggle_schedule(self):
         if self.run_mode == "schedule":
             self.stop_run()
-            self.status.set("定時點擊已停止。")
+            self.status.set("定時任務已停止。")
             return
-        if self.run_mode is not None:
-            self.status.set("請先停止目前的自動操作或回放，再開始定時點擊。")
+        if self.run_mode is not None or self.recording:
+            self.status.set("請先停止目前的自動操作、回放或錄製，再開始定時任務。")
             return
-        target = self.schedule_target
-        if target is None or not window_click.exists(target):
-            messagebox.showerror("尚未選取目標", "請先按「選取目標按鈕…」。目標程式重開後需要重新選取。")
+        tasks = [task for task in self.tasks if window_click.exists(task)]
+        if not tasks:
+            messagebox.showerror("沒有可執行的任務", "請先新增任務。目標程式重開後需要重新新增。")
             return
         try:
-            minutes = float(self.schedule_minutes.get())
             idle = float(self.idle_seconds.get())
-            if not (0.1 <= minutes <= 1440 and 0 <= idle <= 600):
+            if not 0 <= idle <= 600:
                 raise ValueError
         except ValueError:
-            messagebox.showerror("設定錯誤", "間隔請輸入 0.1 到 1440 分鐘，閒置請輸入 0 到 600 秒。")
+            messagebox.showerror("設定錯誤", "閒置請輸入 0 到 600 秒。")
             return
         stop = self.stop_event = threading.Event()
         self.run_mode = "schedule"
-        self.schedule_button.configure(text="停止定時點擊 (F9)")
-        self.status.set(f"定時點擊已開始，閒置 {idle:g} 秒後執行第一次。")
+        self.schedule_button.configure(text="停止定時任務 (F9)")
+        self.status.set(f"定時任務已開始（{len(tasks)} 個），閒置 {idle:g} 秒後執行。")
         self.worker = threading.Thread(target=self.schedule_loop,
-                                       args=(stop, target, minutes * 60, idle), daemon=True)
+                                       args=(stop, tasks, idle, self.key_method.get()), daemon=True)
         self.worker.start()
 
-    def schedule_loop(self, stop, target, interval, idle):
-        count = 0
-        message = "定時點擊已停止。"
+    def schedule_loop(self, stop, tasks, idle, key_method):
+        now = time.perf_counter()
+        queue_ = [[now, order, task] for order, task in enumerate(tasks)]  # [due, order, task]
+        message = "定時任務已停止。"
         try:
             while not stop.is_set():
-                if not window_click.exists(target):
-                    message = "目標視窗已關閉，定時點擊停止。"
+                queue_ = [item for item in queue_ if window_click.exists(item[2])]
+                if not queue_:
+                    message = "目標視窗都已關閉，定時任務停止。"
                     break
+                now = time.perf_counter()
+                due = [entry for entry in queue_ if entry[0] <= now]
+                if not due:
+                    soonest = min(entry[0] for entry in queue_)
+                    self.wait_until(stop, min(soonest, now + 1), 0.2)
+                    continue
                 if not window_click.user_is_idle(idle):
                     stop.wait(0.2)
                     continue
+                item = min(due, key=lambda entry: entry[1])  # list order is the priority
+                task = item[2]
+                batch = [item]
+                if task.click:
+                    batch = sorted((entry for entry in queue_
+                                    if entry[2].click and entry[2].hwnd == task.hwnd
+                                    and entry[0] <= now + BATCH_WINDOW_SECONDS), key=lambda entry: entry[1])
                 try:
-                    window_click.click_once(target, lambda: send_mouse_event("左鍵", True),
-                                            lambda: send_mouse_event("左鍵", False))
-                    count += 1
-                    wait, result = interval, f"已點擊 {count} 次"
-                except OSError as exc:
-                    wait, result = min(interval, RETRY_SECONDS), f"這次沒有點擊：{exc}"
-                due = time.strftime("%H:%M:%S", time.localtime(time.time() + wait))
-                self.post(self.show_schedule_status, stop, f"{result}。下次約 {due}。")
-                end = time.perf_counter() + wait
-                while (window_click.exists(target) and time.perf_counter() < end
-                       and self.wait_until(stop, min(end, time.perf_counter() + 1), 0.2)):
-                    pass
+                    if task.click:
+                        results = window_click.click_batch(
+                            [window_click.Target(e[2].hwnd, *e[2].click, e[2].title) for e in batch],
+                            lambda: send_mouse_event("左鍵", True), lambda: send_mouse_event("左鍵", False),
+                            stop.is_set)
+                    else:
+                        self.replay_in_window(stop, task, key_method)
+                        results = [None]
+                except (OSError, ValueError) as exc:
+                    results = [str(exc)] * len(batch)
+                finished = time.perf_counter()
+                for entry, error in zip(batch, results):
+                    seconds = entry[2].minutes * 60
+                    entry[0] = finished + (seconds if error is None else min(seconds, RETRY_SECONDS))
+                if stop.is_set():
+                    break
+                errors = [error for error in results if error]
+                result = f"已執行 {len(results) - len(errors)} 個"
+                if errors:
+                    result += f"，{len(errors)} 個未完成：{errors[0]}"
+                next_due = min(entry[0] for entry in queue_) - time.perf_counter()
+                clock = time.strftime("%H:%M:%S", time.localtime(time.time() + max(0, next_due)))
+                self.post(self.show_schedule_status, stop,
+                          f"{task.title[:20]}：{result}。下一個任務約 {clock}。")
         finally:
             self.post(self.finish_run, stop, message)
+
+    def replay_in_window(self, stop, task, key_method):
+        held_keys, held_buttons = set(), set()
+        with window_click.visit(task.hwnd):
+            presses = self.physical_presses
+            start = time.perf_counter()
+            try:
+                for event in task.events:
+                    if not self.wait_until(stop, start + event["t"], 0.02):
+                        return
+                    if self.physical_presses != presses:
+                        raise OSError("偵測到你在操作鍵盤或滑鼠，回放中止")
+                    kind = event["kind"]
+                    if kind.startswith("mouse_"):
+                        x, y = window_click.screen_point(task.hwnd, event["x"], event["y"])
+                        if kind == "mouse_move":
+                            send_mouse_move(x, y)
+                        elif kind == "mouse_down":
+                            window_click.require_on_top(task.hwnd, x, y)
+                            send_mouse_move(x, y)
+                            time.sleep(0.05)
+                            held_buttons.add(event["button"])
+                            send_mouse_event(event["button"], True)
+                        else:
+                            send_mouse_event(event["button"], False, x, y)
+                            held_buttons.discard(event["button"])
+                    elif kind == "key_down":
+                        window_click.require_foreground(task.hwnd)
+                        held_keys.add(event["vk"])
+                        send_key_event(event["vk"], True, key_method)
+                    else:
+                        send_key_event(event["vk"], False, key_method)
+                        held_keys.discard(event["vk"])
+            finally:
+                for vk in held_keys:
+                    send_key_event(vk, False, key_method)
+                for button in held_buttons:
+                    send_mouse_event(button, False)
 
     def show_schedule_status(self, stop, text):
         if stop is self.stop_event and not stop.is_set():
@@ -814,6 +984,7 @@ class AutoClickerApp:
                 if kind == "mouse_down" and is_own_window(x, y):
                     return
                 self.held_in_recording.add(held)
+                self.remember_window(kind, x, y)
             elif held in self.held_in_recording:
                 self.held_in_recording.discard(held)
             else:
@@ -867,6 +1038,7 @@ class AutoClickerApp:
     def clear_recording(self):
         self.recording = False
         self.held_in_recording.clear()
+        self.recording_window = None
         self.events.clear()
         if self.record_button is not None and self.record_button.winfo_exists():
             self.record_button.configure(text="開始錄製 (F7)")
@@ -984,6 +1156,7 @@ class AutoClickerApp:
                 if e["kind"] in ("mouse_down", "mouse_up") and e.get("button") not in MOUSE_FLAGS:
                     raise ValueError("檔案含無效滑鼠按鍵。")
             self.events = events
+            self.recording_window = None
             self.refresh_events()
             self.status.set(f"已匯入 {len(self.events)} 個動作。")
         except (OSError, ValueError, KeyError, TypeError, AttributeError, json.JSONDecodeError) as exc:

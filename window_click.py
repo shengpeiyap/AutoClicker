@@ -6,7 +6,9 @@ For programs that ignore background messages, so the click has to be real input.
 from __future__ import annotations
 
 import ctypes
+import os
 import time
+from contextlib import contextmanager
 from ctypes import wintypes
 from typing import Callable, NamedTuple
 
@@ -51,18 +53,50 @@ class Target(NamedTuple):
     title: str
 
 
+def window_at(screen_x: int, screen_y: int) -> int | None:
+    """Top-level window under a screen point."""
+    return user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(screen_x, screen_y)), GA_ROOT)
+
+
+def title_of(hwnd: int) -> str:
+    title = ctypes.create_unicode_buffer(256)
+    user32.GetWindowTextW(hwnd, title, len(title))
+    return title.value or "（無標題視窗）"
+
+
+def screen_point(hwnd: int, x: int, y: int) -> tuple[int, int]:
+    point = wintypes.POINT(x, y)
+    user32.ClientToScreen(hwnd, ctypes.byref(point))
+    return point.x, point.y
+
+
 def target_at(screen_x: int, screen_y: int) -> Target | None:
-    hwnd = user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(screen_x, screen_y)), GA_ROOT)
+    hwnd = window_at(screen_x, screen_y)
     if not hwnd:
         return None
     point = wintypes.POINT(screen_x, screen_y)
     user32.ScreenToClient(hwnd, ctypes.byref(point))
-    title = ctypes.create_unicode_buffer(256)
-    user32.GetWindowTextW(hwnd, title, len(title))
-    return Target(hwnd, point.x, point.y, title.value or "（無標題視窗）")
+    return Target(hwnd, point.x, point.y, title_of(hwnd))
 
 
-def exists(target: Target) -> bool:
+def require_on_top(hwnd: int, x: int, y: int) -> None:
+    """Never click something that happens to be on top of the target."""
+    if window_at(x, y) != hwnd:
+        raise OSError("點擊位置被其他視窗擋住，或超出目標視窗")
+
+
+def require_foreground(hwnd: int) -> None:
+    if user32.GetForegroundWindow() != hwnd:
+        raise OSError("目標視窗失去焦點")
+
+
+def is_own(hwnd: int) -> bool:
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value == os.getpid()
+
+
+def exists(target) -> bool:
     return bool(user32.IsWindow(target.hwnd))
 
 
@@ -104,35 +138,59 @@ def focus(hwnd: int) -> bool:
     return became_foreground(hwnd)
 
 
-def click_once(target: Target, press: Callable[[], None], release: Callable[[], None]) -> None:
-    """Raise OSError without clicking if the target cannot be brought to the front."""
+@contextmanager
+def visit(hwnd: int):
+    """Bring a window forward for the block, then give focus and cursor back.
+
+    Raises OSError without running the block if it cannot be brought forward.
+    """
     previous = user32.GetForegroundWindow()
     cursor = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(cursor))
-    minimized = bool(user32.IsIconic(target.hwnd))
+    minimized = bool(user32.IsIconic(hwnd))
     if minimized:
-        user32.ShowWindow(target.hwnd, SW_RESTORE)
+        user32.ShowWindow(hwnd, SW_RESTORE)
         time.sleep(0.4)
     try:
-        if not focus(target.hwnd):
+        if not focus(hwnd):
             raise OSError("Windows 不允許切換到目標視窗")
         time.sleep(0.2)
-        point = wintypes.POINT(target.x, target.y)
-        user32.ClientToScreen(target.hwnd, ctypes.byref(point))
-        # Never click something that happens to be on top of the target.
-        if user32.GetAncestor(user32.WindowFromPoint(point), GA_ROOT) != target.hwnd:
-            raise OSError("點擊位置被其他視窗擋住，或超出目標視窗")
-        user32.SetCursorPos(point.x, point.y)
-        time.sleep(0.15)  # games read the cursor once per frame
-        press()
-        try:
-            time.sleep(0.08)
-        finally:
-            release()
+        yield
         time.sleep(0.1)
     finally:
         user32.SetCursorPos(cursor.x, cursor.y)
         if minimized:
-            user32.ShowWindow(target.hwnd, SW_MINIMIZE)
-        if previous and previous != target.hwnd:
+            user32.ShowWindow(hwnd, SW_MINIMIZE)
+        if previous and previous != hwnd:
             focus(previous)
+
+
+def click_batch(targets: list[Target], press: Callable[[], None], release: Callable[[], None],
+                cancelled: Callable[[], bool] = lambda: False) -> list[str | None]:
+    """Click several buttons of one window in a single visit.
+
+    Returns one entry per target: None if clicked, otherwise why it was not.
+    Raises OSError if the window cannot be brought forward at all.
+    """
+    results: list[str | None] = ["已取消"] * len(targets)
+    with visit(targets[0].hwnd):
+        for index, target in enumerate(targets):
+            if cancelled():
+                break
+            if index:
+                time.sleep(0.3)  # let the program react to the previous click
+            try:
+                x, y = screen_point(target.hwnd, target.x, target.y)
+                require_on_top(target.hwnd, x, y)
+            except OSError as exc:
+                results[index] = str(exc)
+                continue
+            user32.SetCursorPos(x, y)
+            time.sleep(0.15)  # games read the cursor once per frame
+            press()
+            try:
+                time.sleep(0.08)
+            finally:
+                release()
+            results[index] = None
+    return results
