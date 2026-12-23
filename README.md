@@ -2,6 +2,8 @@
 
 AutoClicker 是一款 Windows 桌面自動操作工具，支援滑鼠點擊、鍵盤按鍵、動作錄製與循環回放。介面分為精簡的自動操作主視窗，以及獨立的錄製與回放面板。
 
+Android 版本見 [AutoClicker-Android](https://github.com/shengpeiyap/AutoClicker-Android)。
+
 ## 下載與啟動
 
 前往 [GitHub Releases](https://github.com/shengpeiyap/AutoClicker/releases) 下載最新版本的 `AutoClicker.exe`，下載後雙擊即可啟動，無需另外安裝 Python。

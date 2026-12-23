@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.2.0 — 2026-12-23
+
+- The scheduled task list is now saved and reloaded on the next launch, without starting by itself.
+- Tasks reconnect only to a certain window match, and can be reconnected by hand.
+- Added task import/export for moving the list to another computer.
+- Linked the Android version in the README.
+
 ## 1.1.0 — 2026-12-22
 
 - Added scheduled tasks: click buttons or replay a recording in chosen windows on a timer, once the user is idle, then restore focus and cursor (F9).
