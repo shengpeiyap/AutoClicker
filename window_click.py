@@ -16,6 +16,7 @@ user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 GA_ROOT = 2
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 SW_MINIMIZE = 6
 SW_RESTORE = 9
 VK_MENU = 0x12
@@ -46,6 +47,18 @@ user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintyp
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
 
 
+EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                                ctypes.POINTER(wintypes.DWORD)]
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+
 class Target(NamedTuple):
     hwnd: int
     x: int  # client coordinates, so the window may be moved afterwards
@@ -62,6 +75,71 @@ def title_of(hwnd: int) -> str:
     title = ctypes.create_unicode_buffer(256)
     user32.GetWindowTextW(hwnd, title, len(title))
     return title.value or "（無標題視窗）"
+
+
+def program_of(hwnd: int) -> str:
+    """File name of the program that owns a window, or "" if it cannot be read."""
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    process = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not process:
+        return ""
+    try:
+        path = ctypes.create_unicode_buffer(1024)
+        length = wintypes.DWORD(len(path))
+        if not kernel32.QueryFullProcessImageNameW(process, 0, path, ctypes.byref(length)):
+            return ""
+        return os.path.basename(path.value).lower()
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def class_of(hwnd: int) -> str:
+    name = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, name, len(name))
+    return name.value
+
+
+def client_size(hwnd: int) -> tuple[int, int]:
+    """(0, 0) while minimized, when the real size is not available."""
+    rect = wintypes.RECT()
+    if user32.IsIconic(hwnd) or not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return 0, 0
+    return rect.right, rect.bottom
+
+
+def visible_windows() -> list[int]:
+    found = []
+
+    def collect(hwnd, _):
+        if user32.IsWindowVisible(hwnd):
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(EnumWindowsProc(collect), 0)
+    return found
+
+
+def identity(hwnd: int) -> dict:
+    """What is saved to recognise this window after a restart."""
+    return {"exe": program_of(hwnd), "cls": class_of(hwnd), "size": client_size(hwnd)}
+
+
+def find_window(title: str, exe: str, cls: str, size: tuple[int, int]) -> tuple[int, str]:
+    """(window, "") only for a single certain match, otherwise (0, reason)."""
+    same_kind = [hwnd for hwnd in visible_windows()
+                 if class_of(hwnd) == cls and not is_own(hwnd) and program_of(hwnd) == exe]
+    if not same_kind:
+        return 0, "程式未開啟"
+    matches = [hwnd for hwnd in same_kind if title_of(hwnd) == title]
+    if not matches:
+        return 0, "視窗標題不同"
+    if len(matches) > 1:
+        return 0, "有多個相同視窗"
+    current = client_size(matches[0])
+    if (0, 0) not in (current, size) and current != size:
+        return 0, "視窗大小改變"
+    return matches[0], ""
 
 
 def screen_point(hwnd: int, x: int, y: int) -> tuple[int, int]:

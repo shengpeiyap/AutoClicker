@@ -13,9 +13,10 @@ import tkinter as tk
 import winsound
 from ctypes import wintypes
 from tkinter import filedialog, messagebox, ttk
-from typing import NamedTuple
 
+import task_store
 import window_click
+from task_store import Task
 
 
 def resource_path(relative_path: str) -> str:
@@ -282,20 +283,6 @@ def beep(started: bool) -> None:
     threading.Thread(target=winsound.Beep, args=(1200 if started else 600, 120), daemon=True).start()
 
 
-class Task(NamedTuple):
-    """One scheduled job: click a button, or replay a recording, in a window."""
-    hwnd: int
-    title: str
-    minutes: float
-    click: tuple[int, int] | None = None  # client coordinates
-    events: tuple = ()  # recorded events with client coordinates
-
-    def label(self) -> str:
-        what = (f"點擊 ({self.click[0]}, {self.click[1]})" if self.click
-                else f"回放 {len(self.events)} 個動作")
-        return f"每 {self.minutes:g} 分鐘　{what}　—　{self.title[:40]}"
-
-
 class StatusOverlay:
     """Screen-corner badge shown while something runs, even if the app is hidden."""
     def __init__(self, root):
@@ -343,6 +330,8 @@ class AutoClickerApp:
         self.pick_position = False
         self.pick_for_schedule = False
         self.tasks = []
+        self.tasks_path = task_store.default_path()
+        self.pick_task_index = None  # task being reconnected
         self.recording_window = None  # (hwnd, title, client origin x, y)
         self.physical_presses = 0
         self.last_move_recorded = 0.0
@@ -361,6 +350,7 @@ class AutoClickerApp:
         self.hook.ready.wait(2)
         self._build_ui()
         self.overlay = StatusOverlay(root)
+        self.load_tasks()
         self.shown_state = (None, False)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_id = root.after(UI_POLL_MS, self.poll_inbox)
@@ -444,11 +434,14 @@ class AutoClickerApp:
         ttk.Entry(row, textvariable=self.schedule_minutes, width=7).pack(side="left", padx=4)
         ttk.Label(row, text="分鐘").pack(side="left")
         ttk.Button(row, text="新增點擊任務…", command=self.begin_pick_target).pack(side="left", padx=(12, 0))
-        ttk.Label(row, text="越上面越優先；回放任務從錄製面板新增", foreground="#555").pack(side="left", padx=10)
+        ttk.Button(row, text="匯出任務…", command=self.export_tasks).pack(side="right")
+        ttk.Button(row, text="匯入任務…", command=self.import_tasks).pack(side="right", padx=4)
+        ttk.Label(row, text="越上面越優先", foreground="#555").pack(side="left", padx=10)
         self.task_list = tk.Listbox(schedule, height=4, selectmode="browse")
         self.task_list.pack(fill="x", pady=8)
         row = ttk.Frame(schedule); row.pack(fill="x")
         ttk.Button(row, text="移除選取", command=self.remove_task).pack(side="left")
+        ttk.Button(row, text="重新連接", command=self.begin_reconnect).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="上移", width=5, command=lambda: self.move_task(-1)).pack(side="left", padx=(4, 0))
         ttk.Button(row, text="下移", width=5, command=lambda: self.move_task(1)).pack(side="left", padx=(4, 0))
         ttk.Label(row, text="閒置").pack(side="left", padx=(12, 0))
@@ -745,6 +738,117 @@ class AutoClickerApp:
         self.tasks.append(task)
         self.task_list.insert(tk.END, task.label())
         self.status.set(f"已新增任務，共 {len(self.tasks)} 個。按 F9 開始。")
+        self.save_tasks()
+
+    def show_tasks(self, selected=None):
+        self.task_list.delete(0, tk.END)
+        for task in self.tasks:
+            self.task_list.insert(tk.END, task.label())
+        if selected is not None:
+            self.task_list.selection_set(selected)
+            self.task_list.see(selected)
+
+    def settings(self):
+        return {"idle": self.idle_seconds.get(), "minutes": self.schedule_minutes.get(),
+                "key_method": self.key_method.get()}
+
+    def save_tasks(self):
+        try:
+            task_store.save(self.tasks_path, self.tasks, self.settings())
+        except OSError as exc:
+            self.status.set(f"任務清單儲存失敗：{exc}")
+
+    def load_tasks(self):
+        try:
+            tasks, settings = task_store.load(self.tasks_path)
+        except (OSError, ValueError) as exc:
+            # Keep the unreadable file instead of overwriting it at the next save.
+            try:
+                os.replace(self.tasks_path, self.tasks_path + ".bad")
+            except OSError:
+                pass
+            self.status.set("任務清單讀取失敗，原檔案已另存為 tasks.json.bad。")
+            messagebox.showwarning("任務清單讀取失敗", str(exc))
+            return
+        self.apply_settings(settings)
+        self.tasks = tasks
+        self.connect_tasks()
+        if tasks:
+            connected = sum(bool(task.hwnd) for task in self.tasks)
+            self.status.set(f"已載入 {len(tasks)} 個任務，{connected} 個已連接。按 F9 開始。")
+
+    def apply_settings(self, settings):
+        for key, variable in (("idle", self.idle_seconds), ("minutes", self.schedule_minutes),
+                              ("key_method", self.key_method)):
+            if isinstance(settings.get(key), str):
+                variable.set(settings[key])
+
+    def export_tasks(self):
+        if not self.tasks:
+            messagebox.showinfo("沒有任務", "請先新增任務再匯出。")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".json", initialfile="AutoClicker-tasks.json",
+                                            filetypes=(("JSON 檔案", "*.json"),))
+        if not path:
+            return
+        try:
+            task_store.save(path, self.tasks, self.settings())
+        except OSError as exc:
+            messagebox.showerror("匯出失敗", str(exc))
+            return
+        self.status.set(f"已匯出 {len(self.tasks)} 個任務。")
+
+    def import_tasks(self):
+        if self.run_mode == "schedule":
+            self.status.set("定時任務進行中，請先按 F9 停止再匯入。")
+            return
+        path = filedialog.askopenfilename(filetypes=(("JSON 檔案", "*.json"),))
+        if not path:
+            return
+        try:
+            tasks, settings = task_store.load(path)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror("匯入失敗", str(exc))
+            return
+        if not tasks:
+            messagebox.showerror("匯入失敗", "檔案裡沒有任務。")
+            return
+        replace = True
+        if self.tasks:
+            replace = messagebox.askyesnocancel(
+                "匯入任務", f"要取代目前的 {len(self.tasks)} 個任務嗎？\n\n是：取代　否：加在後面")
+            if replace is None:
+                return
+        if replace:
+            self.apply_settings(settings)
+            self.tasks = tasks
+        else:
+            self.tasks = self.tasks + tasks
+        self.connect_tasks()
+        self.save_tasks()
+        missing = sum(not task.hwnd for task in self.tasks)
+        note = f"，{missing} 個未連接，請開啟目標程式或按「重新連接」" if missing else ""
+        self.status.set(f"已匯入 {len(tasks)} 個任務{note}。")
+
+    def connect_tasks(self):
+        """Find the windows of tasks that have none, or whose window has closed."""
+        for index, task in enumerate(self.tasks):
+            if task.hwnd and window_click.exists(task):
+                continue
+            hwnd, problem = window_click.find_window(task.title, task.exe, task.cls, task.size)
+            self.tasks[index] = task._replace(hwnd=hwnd, problem=problem)
+        self.show_tasks()
+
+    def begin_reconnect(self):
+        selected = self.task_list.curselection()
+        if self.run_mode == "schedule" or not selected:
+            self.status.set("請先停止定時任務，再選取要重新連接的項目。")
+            return
+        self.pick_position = True
+        self.pick_for_schedule = True
+        self.pick_task_index = selected[0]
+        what = "該按鈕" if self.tasks[selected[0]].click else "目標視窗（例如標題列）"
+        self.status.set(f"切到目標程式，點一下{what}（這一下會真的點到）；按 Esc 取消。")
 
     def remove_task(self):
         selected = self.task_list.curselection()
@@ -753,6 +857,7 @@ class AutoClickerApp:
             return
         del self.tasks[selected[0]]
         self.task_list.delete(selected[0])
+        self.save_tasks()
 
     def move_task(self, step):
         selected = self.task_list.curselection()
@@ -769,6 +874,7 @@ class AutoClickerApp:
         self.task_list.insert(new, task.label())
         self.task_list.selection_set(new)
         self.task_list.see(new)
+        self.save_tasks()
 
     def begin_pick_target(self):
         if self.run_mode == "schedule":
@@ -778,15 +884,34 @@ class AutoClickerApp:
             return
         self.pick_position = True
         self.pick_for_schedule = True
+        self.pick_task_index = None
         self.status.set("切到目標程式，點一下要定時點擊的按鈕（這一下會真的點到）；按 Esc 取消。")
 
     def set_schedule_target(self, x, y):
+        index, self.pick_task_index = self.pick_task_index, None
         target = None if is_own_window(x, y) else window_click.target_at(x, y)
-        minutes = self.new_task_minutes()
+        minutes = self.new_task_minutes() if index is None else self.tasks[index].minutes
         if target is None or minutes is None:
-            self.status.set("沒有新增任務，請重新選取其他程式的視窗。")
+            self.status.set("沒有選到其他程式的視窗，請重新操作。")
             return
-        self.add_task(Task(target.hwnd, target.title, minutes, click=(target.x, target.y)))
+        found = {"hwnd": target.hwnd, "title": target.title, "problem": "",
+                 **window_click.identity(target.hwnd)}
+        if index is None:
+            self.add_task(Task(minutes=minutes, click=(target.x, target.y), **found))
+            return
+        task = self.tasks[index]
+        message = "已重新連接任務。"
+        if task.click:
+            found["click"] = (target.x, target.y)
+        elif (0, 0) not in (task.size, found.get("size", (0, 0))) and task.size != found.get("size"):
+            # Recorded positions are pixels, so they only fit the original size.
+            message = (f"已重新連接，但視窗大小與錄製時不同（原為 {task.size[0]}×{task.size[1]}），"
+                       "回放位置可能偏掉，建議調回原大小或重錄。")
+            found["size"] = task.size
+        self.tasks[index] = task._replace(**found)
+        self.show_tasks(index)
+        self.status.set(message)
+        self.save_tasks()
 
     def remember_window(self, kind, x, y):
         """Note which window a recording was made in, for scheduled replay."""
@@ -819,7 +944,7 @@ class AutoClickerApp:
             if "x" in copy:
                 copy["x"], copy["y"] = copy["x"] - left, copy["y"] - top
             events.append(copy)
-        self.add_task(Task(hwnd, title, minutes, events=tuple(events)))
+        self.add_task(Task(hwnd, title, minutes, events=tuple(events), **window_click.identity(hwnd)))
 
     def toggle_schedule(self):
         if self.run_mode == "schedule":
@@ -829,9 +954,11 @@ class AutoClickerApp:
         if self.run_mode is not None or self.recording:
             self.status.set("請先停止目前的自動操作、回放或錄製，再開始定時任務。")
             return
-        tasks = [task for task in self.tasks if window_click.exists(task)]
+        self.connect_tasks()  # programs may have been opened or closed since last time
+        tasks = [task for task in self.tasks if task.hwnd]
         if not tasks:
-            messagebox.showerror("沒有可執行的任務", "請先新增任務。目標程式重開後需要重新新增。")
+            messagebox.showerror("沒有可執行的任務",
+                                 "請先新增任務；未連接的任務請開啟目標程式，或選取後按「重新連接」。")
             return
         try:
             idle = float(self.idle_seconds.get())
@@ -843,7 +970,10 @@ class AutoClickerApp:
         stop = self.stop_event = threading.Event()
         self.run_mode = "schedule"
         self.schedule_button.configure(text="停止定時任務 (F9)")
-        self.status.set(f"定時任務已開始（{len(tasks)} 個），閒置 {idle:g} 秒後執行。")
+        skipped = len(self.tasks) - len(tasks)
+        note = f"，{skipped} 個未連接已略過" if skipped else ""
+        self.status.set(f"定時任務已開始（{len(tasks)} 個{note}），閒置 {idle:g} 秒後執行。")
+        self.save_tasks()
         self.worker = threading.Thread(target=self.schedule_loop,
                                        args=(stop, tasks, idle, self.key_method.get()), daemon=True)
         self.worker.start()
@@ -1142,19 +1272,7 @@ class AutoClickerApp:
                     else:
                         expanded.append(old)
                 events = expanded
-            for e in events:
-                if not isinstance(e.get("t"), (int, float)) or e["t"] < 0:
-                    raise ValueError("檔案的動作時間格式不正確。")
-                if e.get("kind") not in ("key_down", "key_up", "mouse_move", "mouse_down", "mouse_up"):
-                    raise ValueError("檔案含未知動作類型。")
-                if e["kind"].startswith("key_") and not 0 <= int(e["vk"]) <= 255:
-                    raise ValueError("檔案含無效按鍵。")
-                if e["kind"].startswith("mouse_") and ("x" not in e or "y" not in e):
-                    raise ValueError("檔案含無效滑鼠座標。")
-                if e["kind"].startswith("mouse_"):
-                    e["x"], e["y"] = int(e["x"]), int(e["y"])
-                if e["kind"] in ("mouse_down", "mouse_up") and e.get("button") not in MOUSE_FLAGS:
-                    raise ValueError("檔案含無效滑鼠按鍵。")
+            task_store.validate_events(events)
             self.events = events
             self.recording_window = None
             self.refresh_events()
@@ -1170,6 +1288,7 @@ class AutoClickerApp:
         self.run_mode = None
         self.recording = False
         self.pick_position = False
+        self.save_tasks()
         self.root.after_cancel(self.poll_id)
         self.hook.stop()
         self.root.destroy()
